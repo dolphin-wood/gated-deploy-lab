@@ -1,0 +1,35 @@
+name: Release - push production tag
+on:
+  workflow_dispatch:
+    inputs:
+      release_branch: { description: 'release branch (e.g. v0.1.x)', required: true, type: string }
+permissions:
+  contents: write
+  actions: write
+jobs:
+  push-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RELEASE_BRANCH: ${{ inputs.release_branch }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ inputs.release_branch }}' }
+      - run: |
+          set -euo pipefail
+          VERSION="$(jq -r .version package.json)"
+          SUBJECT="$(git log -1 --format=%s)"
+          case "${SUBJECT}" in
+            "chore(release): ${VERSION}" | "chore(release): ${VERSION} (#"*) ;;
+            *) echo "tip is not the version bump commit: ${SUBJECT}" >&2; exit 1 ;;
+          esac
+          if git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" >/dev/null; then
+            echo "tag exists" >&2; exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v${VERSION}" -m "chore(release): ${VERSION}"
+          git push origin "refs/tags/v${VERSION}"
+          # see the comment in deploy-production.yml
+          gh workflow run deploy-production.yml --repo "${GITHUB_REPOSITORY}" --ref "v${VERSION}"

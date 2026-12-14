@@ -1,0 +1,48 @@
+name: Deploy
+run-name: Deploy ${{ github.ref_name }}
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+-[0-9]+'
+  # A tag pushed with GITHUB_TOKEN does not start workflows, so the release-tag workflow dispatches this one.
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "resolved ${{ github.ref_name }} -> ${{ github.sha }}"
+  prepare:
+    needs: guard
+    runs-on: ubuntu-latest
+    environment: shared
+    timeout-minutes: 5
+    steps:
+      - run: sleep 10
+  web-a:
+    needs: guard
+    uses: ./.github/workflows/reusable-app.yml
+    with: { app: web-a, environment: pick-a }
+  web-b:
+    needs: guard
+    uses: ./.github/workflows/reusable-app.yml
+    with: { app: web-b, environment: pick-b }
+  web-c:
+    needs: guard
+    uses: ./.github/workflows/reusable-app.yml
+    with: { app: web-c, environment: pick-c, deploy_seconds: 30 }
+  leader:
+    needs: guard
+    uses: ./.github/workflows/reusable-app.yml
+    with: { app: leader, environment: pick-leader, deploy_seconds: 35 }
+  leader-extra:
+    needs: guard
+    uses: ./.github/workflows/reusable-app.yml
+    with: { app: leader-extra, environment: pick-leader, deploy_seconds: 25 }
+  follower:
+    needs: guard
+    uses: ./.github/workflows/reusable-app.yml
+    with: { app: follower, environment: pick-follower, deploy_seconds: 25 }

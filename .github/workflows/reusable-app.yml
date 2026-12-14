@@ -1,0 +1,36 @@
+name: reusable-app
+on:
+  workflow_call:
+    inputs:
+      app: { required: true, type: string }
+      environment: { required: true, type: string }
+      deploy_seconds: { required: false, type: number, default: 20 }
+permissions:
+  contents: read
+jobs:
+  approve:
+    name: approve ${{ inputs.app }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 5
+    steps:
+      - run: echo "picked ${{ inputs.app }} via ${{ inputs.environment }}"
+  deploy:
+    name: ${{ inputs.app }}
+    needs: approve
+    runs-on: ubuntu-latest
+    environment: shared
+    timeout-minutes: 5
+    steps:
+      - name: Simulated build and deploy
+        env:
+          APP: ${{ inputs.app }}
+          FAIL_APP: ${{ vars.FAIL_APP }}
+          SECONDS_TO_RUN: ${{ inputs.deploy_seconds }}
+        run: |
+          sleep "${SECONDS_TO_RUN}"
+          if [ -n "${FAIL_APP}" ] && [ "${FAIL_APP}" = "${APP}" ]; then
+            echo "simulated failure for ${APP}" >&2
+            exit 1
+          fi
+          echo "deployed ${APP} (simulated)"

@@ -57,9 +57,10 @@ jobs:
           JOBS_URL="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100"
 
           # 続けて状態をつかめなかった回数。相手を出すことを一度確かめた後は、一時的な不調で
-          # 保護を外さないように、あきらめるまでの回数を増やす。
+          # 保護を外さないように、あきらめるまでの回数を増やす（3 回 → 10 回）。
           unknown=0
           is_confirmed=false
+          has_warned_truncated=false
           SECONDS=0
 
           while :; do
@@ -68,15 +69,9 @@ jobs:
               exit 1
             fi
 
-            limit=3
-            if [ "${is_confirmed}" = "true" ]; then
-              limit=10
-            fi
-            if [ "${unknown}" -ge "${limit}" ]; then
-              proceed_without_waiting "${WAIT_FOR} のジョブの状態を、続けて ${unknown} 回つかめませんでした（${reason:-理由不明}）。"
-            fi
-
-            # 読み取りと解釈のどちらかに失敗したら、状態をつかめなかったものとして数える。
+            # verdict: go（進む）/ stop（失敗させる）/ wait（待つ）/ unknown（状態をつかめない）
+            verdict="unknown"
+            reason=""
             state=""
             if ! response="$(curl -fsS --max-time 20 \
               -H "Authorization: Bearer ${GITHUB_TOKEN}" \
@@ -98,71 +93,90 @@ jobs:
               state=""
             fi
 
-            if [ -z "${state}" ]; then
-              unknown=$(( unknown + 1 ))
-              echo "$(date +%T) ${reason} (${unknown}/${limit})"
-              sleep 5
-              continue
-            fi
+            if [ -n "${state}" ]; then
+              read -r approve deploy total listed <<<"${state}"
+              echo "$(date +%T) ${WAIT_FOR}: approve=${approve} deploy=${deploy}"
+              if [ "${total}" -gt "${listed}" ] && [ "${has_warned_truncated}" = "false" ]; then
+                has_warned_truncated=true
+                echo "::warning::ジョブが ${total} 個あり、先頭の ${listed} 個しか読めていません。${WAIT_FOR} のジョブを見落とす可能性があります。"
+              fi
 
-            read -r approve deploy total listed <<<"${state}"
-            echo "$(date +%T) ${WAIT_FOR}: approve=${approve} deploy=${deploy}"
-            if [ "${total}" -gt "${listed}" ]; then
-              echo "::warning::ジョブが ${total} 個あり、先頭の ${listed} 個しか読めていません。${WAIT_FOR} のジョブを見落とす可能性があります。"
-            fi
+              # 承認の段階で終わっている（却下・取り消しなど）かどうか。
+              is_approve_closed=false
+              case "${approve}" in
+                completed/failure | completed/cancelled | completed/skipped) is_approve_closed=true ;;
+              esac
 
-            case "${deploy}" in
-              completed/success)
-                echo "${WAIT_FOR} の配信ジョブが成功しています。進みます。"
-                exit 0 ;;
-              waiting/* | queued/* | in_progress/* | pending/* | requested/*)
-                # 配信ジョブがあり、まだ終わっていない。終わるのを待つ。
-                is_confirmed=true
-                unknown=0 ;;
-              completed/skipped)
-                # 承認が却下・取り消しで終わり、配信ジョブが動かなかった。
-                echo "::notice::${WAIT_FOR} は今回の配信対象から外れています (approve=${approve} deploy=${deploy})。待たずに進みます。"
-                exit 0 ;;
-              completed/*)
-                case "${approve}" in
-                  completed/failure | completed/cancelled | completed/skipped)
-                    # 配信が始まる前に、承認の段階で終わっている。
+              case "${deploy}" in
+                completed/success)
+                  echo "${WAIT_FOR} の配信ジョブが成功しています。進みます。"
+                  verdict="go" ;;
+                waiting/* | queued/* | in_progress/* | pending/* | requested/*)
+                  # 配信ジョブがあり、まだ終わっていない。終わるのを待つ。
+                  is_confirmed=true
+                  verdict="wait" ;;
+                completed/failure | completed/timed_out | completed/startup_failure)
+                  # 配信ジョブが動いて失敗した。ほかの状態がどうであっても、止める。
+                  echo "::error::${WAIT_FOR} の配信ジョブが ${deploy} で終わりました。${WAIT_FOR} を配信し直してから、このジョブを再実行してください。"
+                  verdict="stop" ;;
+                completed/skipped | completed/cancelled)
+                  if [ "${is_approve_closed}" = "true" ] && [ "${is_confirmed}" = "false" ]; then
+                    # 承認の段階で終わり、配信ジョブは動かなかった。
                     echo "::notice::${WAIT_FOR} は今回の配信対象から外れています (approve=${approve} deploy=${deploy})。待たずに進みます。"
-                    exit 0 ;;
-                esac
-                echo "::error::${WAIT_FOR} の配信ジョブが ${deploy} で終わりました。${WAIT_FOR} を配信し直してから、このジョブを再実行してください。"
-                exit 1 ;;
-              none)
-                case "${approve}" in
-                  waiting/*)
-                    echo "::notice::${WAIT_FOR} は承認されていません。今回は ${WAIT_FOR} を配信しないものとして、待たずに進みます。"
-                    exit 0 ;;
-                  in_progress/* | completed/success)
-                    # 承認済みで、配信ジョブがまだ出ていない。出てくるのを待つ。
-                    is_confirmed=true
-                    unknown=0 ;;
-                  completed/*)
-                    echo "::notice::${WAIT_FOR} の承認が ${approve} で終わっています。今回は ${WAIT_FOR} を配信しないものとして、待たずに進みます。"
-                    exit 0 ;;
-                  none)
-                    unknown=$(( unknown + 1 ))
-                    reason="${WAIT_FOR} のジョブが、この run に見つからない（ジョブ名が変わった可能性がある）" ;;
-                  *)
-                    # queued などは、承認待ちに入る直前にも、承認された直後にも現れる。次の読み取りで確かめる。
-                    unknown=$(( unknown + 1 ))
-                    reason="${WAIT_FOR} の承認ジョブの状態が定まらない (${approve})" ;;
-                esac ;;
+                    verdict="go"
+                  elif [ "${approve}" = "completed/success" ] || [ "${is_confirmed}" = "true" ]; then
+                    echo "::error::${WAIT_FOR} は承認されていますが、配信ジョブが ${deploy} で終わりました。${WAIT_FOR} を配信し直してから、このジョブを再実行してください。"
+                    verdict="stop"
+                  else
+                    reason="${WAIT_FOR} の状態が食い違っている (approve=${approve} deploy=${deploy})"
+                  fi ;;
+                none)
+                  case "${approve}" in
+                    in_progress/* | completed/success)
+                      # 承認済みで、配信ジョブがまだ出ていない。出てくるのを待つ。
+                      is_confirmed=true
+                      verdict="wait" ;;
+                    waiting/*)
+                      if [ "${is_confirmed}" = "false" ]; then
+                        echo "::notice::${WAIT_FOR} は承認されていません。今回は ${WAIT_FOR} を配信しないものとして、待たずに進みます。"
+                        verdict="go"
+                      else
+                        reason="一度は ${WAIT_FOR} の配信を確かめたのに、承認待ちに戻っている"
+                      fi ;;
+                    none)
+                      reason="${WAIT_FOR} のジョブが、この run に見つからない（ジョブ名が変わった可能性がある）" ;;
+                    *)
+                      if [ "${is_approve_closed}" = "true" ] && [ "${is_confirmed}" = "false" ]; then
+                        echo "::notice::${WAIT_FOR} の承認が ${approve} で終わっています。今回は ${WAIT_FOR} を配信しないものとして、待たずに進みます。"
+                        verdict="go"
+                      else
+                        # queued などは、承認待ちに入る直前にも、承認された直後にも現れる。次の読み取りで確かめる。
+                        reason="${WAIT_FOR} の承認ジョブの状態が定まらない (${approve})"
+                      fi ;;
+                  esac ;;
+                *)
+                  reason="${WAIT_FOR} の配信ジョブの状態を読み取れない (${deploy})" ;;
+              esac
+            fi
+
+            case "${verdict}" in
+              go) exit 0 ;;
+              stop) exit 1 ;;
+              wait)
+                unknown=0
+                sleep 10 ;;
               *)
                 unknown=$(( unknown + 1 ))
-                reason="${WAIT_FOR} の配信ジョブの状態を読み取れない (${deploy})" ;;
+                limit=3
+                if [ "${is_confirmed}" = "true" ]; then
+                  limit=10
+                fi
+                echo "$(date +%T) ${reason} (${unknown}/${limit})"
+                if [ "${unknown}" -ge "${limit}" ]; then
+                  proceed_without_waiting "${WAIT_FOR} のジョブの状態を、続けて ${unknown} 回つかめませんでした（${reason}）。"
+                fi
+                sleep 5 ;;
             esac
-
-            if [ "${unknown}" -gt 0 ]; then
-              echo "$(date +%T) ${reason} (${unknown}/${limit})"
-              sleep 5
-            else
-              sleep 10
-            fi
           done
       - name: Work
         run: |

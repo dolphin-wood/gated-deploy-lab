@@ -28,68 +28,75 @@ jobs:
     timeout-minutes: 10
     steps:
       # Wait for the other unit only when there is positive evidence that it is going out in this run.
-      #   - its run job exists and has not finished        -> wait (stop if it fails or the time limit passes)
-      #   - its pick job is still waiting for approval      -> it is not going out; go on
-      #   - the job list cannot be read, or its jobs are not found (checked three times)
-      #                                                     -> go on WITHOUT waiting, with a warning
       # A problem in this check itself must never block this unit; it only loses the protection.
       - name: Wait for the unit that must finish first
         if: inputs.wait_for != '' && vars.SKIP_WAIT != 'true'
+        shell: bash
         env:
-          GH_TOKEN: ${{ inputs.break_api && 'invalid-token' || github.token }}
-          OTHER: ${{ inputs.wait_for }}
-          TIMEOUT: ${{ inputs.wait_timeout }}
+          GITHUB_TOKEN: ${{ inputs.break_api && 'invalid-token' || github.token }}
+          WAIT_FOR: ${{ inputs.wait_for }}
+          TIMEOUT_SECONDS: ${{ inputs.wait_timeout }}
         run: |
           set -uo pipefail
-          deadline=$(( $(date +%s) + TIMEOUT ))
+          # 相手のジョブ名。呼び出し元でのジョブ名とアプリ名が同じもの（通常版）だけを指定できる
+          APPROVE_JOB="${WAIT_FOR} / pick ${WAIT_FOR}"
+          DEPLOY_JOB="${WAIT_FOR} / run ${WAIT_FOR}"
+          JOBS_URL="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100"
+
+          deadline=$(( $(date +%s) + TIMEOUT_SECONDS ))
           errors=0
           missing=0
-          unprotected() {
-            echo "::warning::$1 Going on WITHOUT waiting for ${OTHER}."
+          proceed_without_waiting() {
+            echo "::warning::$1 ${WAIT_FOR} を待たずに進みます。"
             exit 0
           }
+
           while :; do
-            if ! jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" 2>&1)"; then
+            if ! jobs="$(curl -fsS --max-time 20 \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "${JOBS_URL}" 2>&1)"; then
               errors=$(( errors + 1 ))
-              echo "$(date -u +%T) could not read the job list (${errors}/3): $(head -1 <<<"${jobs}")"
-              [ "${errors}" -ge 3 ] && unprotected "The job list could not be read."
+              echo "$(date +%T) ジョブ一覧を読めませんでした (${errors}/3): $(head -1 <<<"${jobs}")"
+              [ "${errors}" -ge 3 ] && proceed_without_waiting "ジョブ一覧を読めませんでした。"
               sleep 5
               continue
             fi
             errors=0
-            pick="$(jq -r --arg n "${OTHER} / pick ${OTHER}" '.jobs[] | select(.name == $n) | "\(.status)/\(.conclusion)"' <<<"${jobs}")"
-            run="$(jq -r --arg n "${OTHER} / run ${OTHER}" '.jobs[] | select(.name == $n) | "\(.status)/\(.conclusion)"' <<<"${jobs}")"
-            echo "$(date -u +%T) ${OTHER}: pick=${pick:-none} run=${run:-none}"
 
-            if [ -z "${pick}" ] && [ -z "${run}" ]; then
+            approve="$(jq -r --arg name "${APPROVE_JOB}" '.jobs[] | select(.name == $name) | "\(.status)/\(.conclusion)"' <<<"${jobs}" | head -1)"
+            deploy="$(jq -r --arg name "${DEPLOY_JOB}" '.jobs[] | select(.name == $name) | "\(.status)/\(.conclusion)"' <<<"${jobs}" | head -1)"
+            echo "$(date +%T) ${WAIT_FOR}: approve=${approve:-none} deploy=${deploy:-none}"
+
+            if [ -z "${approve}" ] && [ -z "${deploy}" ]; then
               missing=$(( missing + 1 ))
-              [ "${missing}" -ge 3 ] && unprotected "The jobs of ${OTHER} were not found in this run (renamed?)."
+              [ "${missing}" -ge 3 ] && proceed_without_waiting "${WAIT_FOR} のジョブが、この run に見つかりませんでした（ジョブ名が変わった可能性があります）。"
               sleep 5
               continue
             fi
 
-            case "${run}" in
+            case "${deploy}" in
               completed/success)
-                echo "${OTHER} has finished. Going on."
+                echo "${WAIT_FOR} の配信が終わっています。進みます。"
                 exit 0 ;;
               completed/*)
-                echo "::error::${OTHER} ended as ${run}. Stopping."
+                echo "::error::${WAIT_FOR} の配信が ${deploy} で終わりました。${WAIT_FOR} を配信し直してから、このジョブを再実行してください。"
                 exit 1 ;;
               "")
-                case "${pick}" in
-                  in_progress/* | completed/success) ;;
-                  "") ;;
+                case "${approve}" in
+                  in_progress/* | completed/success | "") ;;
                   *)
-                    echo "${OTHER} is not going out in this run (pick=${pick}). Going on without waiting."
+                    echo "${WAIT_FOR} は今回の配信対象ではありません (approve=${approve})。待たずに進みます。"
                     exit 0 ;;
                 esac ;;
             esac
 
             if [ "$(date +%s)" -ge "${deadline}" ]; then
-              echo "::error::${OTHER} did not finish within ${TIMEOUT}s. Stopping."
+              echo "::error::${WAIT_FOR} の配信が ${TIMEOUT_SECONDS} 秒以内に終わりませんでした。${WAIT_FOR} が shared の承認待ちのままになっていないかを確かめ、終わってからこのジョブを再実行してください。"
               exit 1
             fi
-            sleep 5
+            sleep 10
           done
       - name: Work
         run: |

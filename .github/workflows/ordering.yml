@@ -9,6 +9,7 @@ on:
       leader_run: { required: false, default: '40' }
       follower_run: { required: false, default: '5' }
       wait_timeout: { required: false, default: '120' }
+      break_api: { description: 'make the check fail to read the job list', required: false, default: 'false' }
 permissions:
   contents: read
   actions: read
@@ -36,3 +37,4 @@ jobs:
       run_seconds: ${{ fromJSON(inputs.follower_run) }}
       wait_for: leader
       wait_timeout: ${{ fromJSON(inputs.wait_timeout) }}
+      break_api: ${{ fromJSON(inputs.break_api) }}

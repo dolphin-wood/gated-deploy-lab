@@ -8,6 +8,7 @@ on:
       run_seconds: { required: false, type: number, default: 15 }
       wait_for: { required: false, type: string, default: '' }
       wait_timeout: { required: false, type: number, default: 120 }
+      break_api: { required: false, type: boolean, default: false }
 permissions:
   contents: read
   actions: read
@@ -26,32 +27,46 @@ jobs:
     environment: shared
     timeout-minutes: 10
     steps:
-      # If the other unit was picked in this run, wait until its run job has succeeded.
-      # If it was not picked, go on without waiting.
+      # Wait for the other unit only when there is positive evidence that it is going out in this run.
+      #   - its run job exists and has not finished        -> wait (stop if it fails or the time limit passes)
+      #   - its pick job is still waiting for approval      -> it is not going out; go on
+      #   - the job list cannot be read, or its jobs are not found (checked three times)
+      #                                                     -> go on WITHOUT waiting, with a warning
+      # A problem in this check itself must never block this unit; it only loses the protection.
       - name: Wait for the unit that must finish first
-        if: inputs.wait_for != ''
+        if: inputs.wait_for != '' && vars.SKIP_WAIT != 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ inputs.break_api && 'invalid-token' || github.token }}
           OTHER: ${{ inputs.wait_for }}
           TIMEOUT: ${{ inputs.wait_timeout }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           deadline=$(( $(date +%s) + TIMEOUT ))
+          errors=0
+          missing=0
+          unprotected() {
+            echo "::warning::$1 Going on WITHOUT waiting for ${OTHER}."
+            exit 0
+          }
           while :; do
-            jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100")"
+            if ! jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" 2>&1)"; then
+              errors=$(( errors + 1 ))
+              echo "$(date -u +%T) could not read the job list (${errors}/3): $(head -1 <<<"${jobs}")"
+              [ "${errors}" -ge 3 ] && unprotected "The job list could not be read."
+              sleep 5
+              continue
+            fi
+            errors=0
             pick="$(jq -r --arg n "${OTHER} / pick ${OTHER}" '.jobs[] | select(.name == $n) | "\(.status)/\(.conclusion)"' <<<"${jobs}")"
             run="$(jq -r --arg n "${OTHER} / run ${OTHER}" '.jobs[] | select(.name == $n) | "\(.status)/\(.conclusion)"' <<<"${jobs}")"
             echo "$(date -u +%T) ${OTHER}: pick=${pick:-none} run=${run:-none}"
 
-            case "${pick}" in
-              "" | waiting/* | queued/* | pending/*)
-                echo "${OTHER} was not picked in this run. Going on without waiting."
-                exit 0 ;;
-              in_progress/* | completed/success) ;;
-              *)
-                echo "${OTHER} was picked but its pick job ended as ${pick}. Going on without waiting."
-                exit 0 ;;
-            esac
+            if [ -z "${pick}" ] && [ -z "${run}" ]; then
+              missing=$(( missing + 1 ))
+              [ "${missing}" -ge 3 ] && unprotected "The jobs of ${OTHER} were not found in this run (renamed?)."
+              sleep 5
+              continue
+            fi
 
             case "${run}" in
               completed/success)
@@ -60,6 +75,14 @@ jobs:
               completed/*)
                 echo "::error::${OTHER} ended as ${run}. Stopping."
                 exit 1 ;;
+              "")
+                case "${pick}" in
+                  in_progress/* | completed/success) ;;
+                  "") ;;
+                  *)
+                    echo "${OTHER} is not going out in this run (pick=${pick}). Going on without waiting."
+                    exit 0 ;;
+                esac ;;
             esac
 
             if [ "$(date +%s)" -ge "${deadline}" ]; then

@@ -1,0 +1,65 @@
+name: gated
+run-name: gated ${{ inputs.label }}
+on:
+  workflow_dispatch:
+    inputs:
+      label: { description: 'label shown in the run name', required: false, default: '' }
+      pick_delays: { description: 'seconds each pick job sleeps, as a JSON array of six numbers', required: false, default: '[2,2,2,2,2,2]' }
+      run_seconds: { description: 'seconds each run job works', required: false, default: '12' }
+permissions:
+  contents: read
+  actions: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "start"
+  unit-a:
+    needs: guard
+    uses: ./.github/workflows/unit.yml
+    with:
+      unit: unit-a
+      environment: pick-a
+      pick_seconds: ${{ fromJSON(inputs.pick_delays)[0] }}
+      run_seconds: ${{ fromJSON(inputs.run_seconds) }}
+  unit-b:
+    needs: guard
+    uses: ./.github/workflows/unit.yml
+    with:
+      unit: unit-b
+      environment: pick-b
+      pick_seconds: ${{ fromJSON(inputs.pick_delays)[1] }}
+      run_seconds: ${{ fromJSON(inputs.run_seconds) }}
+  unit-c:
+    needs: guard
+    uses: ./.github/workflows/unit.yml
+    with:
+      unit: unit-c
+      environment: pick-c
+      pick_seconds: ${{ fromJSON(inputs.pick_delays)[2] }}
+      run_seconds: ${{ fromJSON(inputs.run_seconds) }}
+  unit-d:
+    needs: guard
+    uses: ./.github/workflows/unit.yml
+    with:
+      unit: unit-d
+      environment: pick-d
+      pick_seconds: ${{ fromJSON(inputs.pick_delays)[3] }}
+      run_seconds: ${{ fromJSON(inputs.run_seconds) }}
+  unit-e:
+    needs: guard
+    uses: ./.github/workflows/unit.yml
+    with:
+      unit: unit-e
+      environment: pick-e
+      pick_seconds: ${{ fromJSON(inputs.pick_delays)[4] }}
+      run_seconds: ${{ fromJSON(inputs.run_seconds) }}
+  unit-f:
+    needs: guard
+    uses: ./.github/workflows/unit.yml
+    with:
+      unit: unit-f
+      environment: pick-f
+      pick_seconds: ${{ fromJSON(inputs.pick_delays)[5] }}
+      run_seconds: ${{ fromJSON(inputs.run_seconds) }}

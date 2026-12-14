@@ -1,0 +1,74 @@
+name: unit
+on:
+  workflow_call:
+    inputs:
+      unit: { required: true, type: string }
+      environment: { required: true, type: string }
+      pick_seconds: { required: false, type: number, default: 2 }
+      run_seconds: { required: false, type: number, default: 15 }
+      wait_for: { required: false, type: string, default: '' }
+      wait_timeout: { required: false, type: number, default: 120 }
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pick:
+    name: pick ${{ inputs.unit }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 5
+    steps:
+      - run: sleep ${{ inputs.pick_seconds }}
+  run:
+    name: run ${{ inputs.unit }}
+    needs: pick
+    runs-on: ubuntu-latest
+    environment: shared
+    timeout-minutes: 10
+    steps:
+      # If the other unit was picked in this run, wait until its run job has succeeded.
+      # If it was not picked, go on without waiting.
+      - name: Wait for the unit that must finish first
+        if: inputs.wait_for != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OTHER: ${{ inputs.wait_for }}
+          TIMEOUT: ${{ inputs.wait_timeout }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + TIMEOUT ))
+          while :; do
+            jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100")"
+            pick="$(jq -r --arg n "${OTHER} / pick ${OTHER}" '.jobs[] | select(.name == $n) | "\(.status)/\(.conclusion)"' <<<"${jobs}")"
+            run="$(jq -r --arg n "${OTHER} / run ${OTHER}" '.jobs[] | select(.name == $n) | "\(.status)/\(.conclusion)"' <<<"${jobs}")"
+            echo "$(date -u +%T) ${OTHER}: pick=${pick:-none} run=${run:-none}"
+
+            case "${pick}" in
+              "" | waiting/* | queued/* | pending/*)
+                echo "${OTHER} was not picked in this run. Going on without waiting."
+                exit 0 ;;
+              in_progress/* | completed/success) ;;
+              *)
+                echo "${OTHER} was picked but its pick job ended as ${pick}. Going on without waiting."
+                exit 0 ;;
+            esac
+
+            case "${run}" in
+              completed/success)
+                echo "${OTHER} has finished. Going on."
+                exit 0 ;;
+              completed/*)
+                echo "::error::${OTHER} ended as ${run}. Stopping."
+                exit 1 ;;
+            esac
+
+            if [ "$(date +%s)" -ge "${deadline}" ]; then
+              echo "::error::${OTHER} did not finish within ${TIMEOUT}s. Stopping."
+              exit 1
+            fi
+            sleep 5
+          done
+      - name: Work
+        run: |
+          sleep ${{ inputs.run_seconds }}
+          echo "done ${{ inputs.unit }}"

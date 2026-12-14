@@ -1,0 +1,38 @@
+name: ordering
+run-name: ordering ${{ inputs.label }}
+on:
+  workflow_dispatch:
+    inputs:
+      label: { description: 'label shown in the run name', required: false, default: '' }
+      leader_pick: { required: false, default: '2' }
+      follower_pick: { required: false, default: '2' }
+      leader_run: { required: false, default: '40' }
+      follower_run: { required: false, default: '5' }
+      wait_timeout: { required: false, default: '120' }
+permissions:
+  contents: read
+  actions: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "start"
+  leader:
+    needs: guard
+    uses: ./.github/workflows/unit.yml
+    with:
+      unit: leader
+      environment: pick-leader
+      pick_seconds: ${{ fromJSON(inputs.leader_pick) }}
+      run_seconds: ${{ fromJSON(inputs.leader_run) }}
+  follower:
+    needs: guard
+    uses: ./.github/workflows/unit.yml
+    with:
+      unit: follower
+      environment: pick-follower
+      pick_seconds: ${{ fromJSON(inputs.follower_pick) }}
+      run_seconds: ${{ fromJSON(inputs.follower_run) }}
+      wait_for: leader
+      wait_timeout: ${{ fromJSON(inputs.wait_timeout) }}

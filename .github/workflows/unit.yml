@@ -30,73 +30,139 @@ jobs:
       # Wait for the other unit only when there is positive evidence that it is going out in this run.
       # A problem in this check itself must never block this unit; it only loses the protection.
       - name: Wait for the unit that must finish first
-        if: inputs.wait_for != '' && vars.SKIP_WAIT != 'true'
+        if: inputs.wait_for != ''
         shell: bash
         env:
           GITHUB_TOKEN: ${{ inputs.break_api && 'invalid-token' || github.token }}
           WAIT_FOR: ${{ inputs.wait_for }}
           TIMEOUT_SECONDS: ${{ inputs.wait_timeout }}
+          SKIP_WAIT: ${{ vars.SKIP_WAIT }}
         run: |
+          # shell: bash は bash -eo pipefail で動く。失敗しうるコマンドは、すべて if で受けて、
+          # このステップが意図しない所で止まらないようにする。
           set -uo pipefail
-          # 相手のジョブ名。呼び出し元でのジョブ名とアプリ名が同じもの（通常版）だけを指定できる
+
+          proceed_without_waiting() {
+            echo "::warning::$1 ${WAIT_FOR} の配信完了を確かめずに進みます。"
+            exit 0
+          }
+
+          if [ "${SKIP_WAIT}" = "true" ]; then
+            proceed_without_waiting "リポジトリ変数 SKIP_WAIT が true です。"
+          fi
+
+          # 相手のジョブ名。呼び出し元でのジョブ名とアプリ名が同じもの（通常版）だけを指定できる。
           APPROVE_JOB="${WAIT_FOR} / pick ${WAIT_FOR}"
           DEPLOY_JOB="${WAIT_FOR} / run ${WAIT_FOR}"
           JOBS_URL="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100"
 
-          deadline=$(( $(date +%s) + TIMEOUT_SECONDS ))
-          errors=0
-          missing=0
-          proceed_without_waiting() {
-            echo "::warning::$1 ${WAIT_FOR} を待たずに進みます。"
-            exit 0
-          }
+          # 続けて状態をつかめなかった回数。相手を出すことを一度確かめた後は、一時的な不調で
+          # 保護を外さないように、あきらめるまでの回数を増やす。
+          unknown=0
+          is_confirmed=false
+          SECONDS=0
 
           while :; do
-            if ! jobs="$(curl -fsS --max-time 20 \
+            if [ "${SECONDS}" -ge "${TIMEOUT_SECONDS}" ]; then
+              echo "::error::${WAIT_FOR} の配信が ${TIMEOUT_SECONDS} 秒以内に終わりませんでした。${WAIT_FOR} が shared の承認待ちのままになっていないかを確かめ、配信が終わってからこのジョブを再実行してください。"
+              exit 1
+            fi
+
+            limit=3
+            if [ "${is_confirmed}" = "true" ]; then
+              limit=10
+            fi
+            if [ "${unknown}" -ge "${limit}" ]; then
+              proceed_without_waiting "${WAIT_FOR} のジョブの状態を、続けて ${unknown} 回つかめませんでした（${reason:-理由不明}）。"
+            fi
+
+            # 読み取りと解釈のどちらかに失敗したら、状態をつかめなかったものとして数える。
+            state=""
+            if ! response="$(curl -fsS --max-time 20 \
               -H "Authorization: Bearer ${GITHUB_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
               "${JOBS_URL}" 2>&1)"; then
-              errors=$(( errors + 1 ))
-              echo "$(date +%T) ジョブ一覧を読めませんでした (${errors}/3): $(head -1 <<<"${jobs}")"
-              [ "${errors}" -ge 3 ] && proceed_without_waiting "ジョブ一覧を読めませんでした。"
+              reason="ジョブ一覧を読めない: $(head -1 <<<"${response}")"
+            elif ! state="$(jq -er --arg approve "${APPROVE_JOB}" --arg deploy "${DEPLOY_JOB}" '
+              def state($name):
+                [.jobs[] | select(.name == $name)] as $matched
+                | if ($matched | length) == 0 then "none"
+                  elif ($matched | length) > 1 then "duplicate"
+                  else ($matched[0] | "\(.status // "unknown")/\(.conclusion // "-")")
+                  end;
+              if (.jobs | type) != "array" then error("jobs is not an array")
+              else "\(state($approve)) \(state($deploy)) \(.total_count // 0) \(.jobs | length)"
+              end' <<<"${response}" 2>&1)"; then
+              reason="ジョブ一覧を解釈できない: $(head -1 <<<"${state}")"
+              state=""
+            fi
+
+            if [ -z "${state}" ]; then
+              unknown=$(( unknown + 1 ))
+              echo "$(date +%T) ${reason} (${unknown}/${limit})"
               sleep 5
               continue
             fi
-            errors=0
 
-            approve="$(jq -r --arg name "${APPROVE_JOB}" '.jobs[] | select(.name == $name) | "\(.status)/\(.conclusion)"' <<<"${jobs}" | head -1)"
-            deploy="$(jq -r --arg name "${DEPLOY_JOB}" '.jobs[] | select(.name == $name) | "\(.status)/\(.conclusion)"' <<<"${jobs}" | head -1)"
-            echo "$(date +%T) ${WAIT_FOR}: approve=${approve:-none} deploy=${deploy:-none}"
-
-            if [ -z "${approve}" ] && [ -z "${deploy}" ]; then
-              missing=$(( missing + 1 ))
-              [ "${missing}" -ge 3 ] && proceed_without_waiting "${WAIT_FOR} のジョブが、この run に見つかりませんでした（ジョブ名が変わった可能性があります）。"
-              sleep 5
-              continue
+            read -r approve deploy total listed <<<"${state}"
+            echo "$(date +%T) ${WAIT_FOR}: approve=${approve} deploy=${deploy}"
+            if [ "${total}" -gt "${listed}" ]; then
+              echo "::warning::ジョブが ${total} 個あり、先頭の ${listed} 個しか読めていません。${WAIT_FOR} のジョブを見落とす可能性があります。"
             fi
 
             case "${deploy}" in
               completed/success)
-                echo "${WAIT_FOR} の配信が終わっています。進みます。"
+                echo "${WAIT_FOR} の配信ジョブが成功しています。進みます。"
+                exit 0 ;;
+              waiting/* | queued/* | in_progress/* | pending/* | requested/*)
+                # 配信ジョブがあり、まだ終わっていない。終わるのを待つ。
+                is_confirmed=true
+                unknown=0 ;;
+              completed/skipped)
+                # 承認が却下・取り消しで終わり、配信ジョブが動かなかった。
+                echo "::notice::${WAIT_FOR} は今回の配信対象から外れています (approve=${approve} deploy=${deploy})。待たずに進みます。"
                 exit 0 ;;
               completed/*)
-                echo "::error::${WAIT_FOR} の配信が ${deploy} で終わりました。${WAIT_FOR} を配信し直してから、このジョブを再実行してください。"
-                exit 1 ;;
-              "")
                 case "${approve}" in
-                  in_progress/* | completed/success | "") ;;
-                  *)
-                    echo "${WAIT_FOR} は今回の配信対象ではありません (approve=${approve})。待たずに進みます。"
+                  completed/failure | completed/cancelled | completed/skipped)
+                    # 配信が始まる前に、承認の段階で終わっている。
+                    echo "::notice::${WAIT_FOR} は今回の配信対象から外れています (approve=${approve} deploy=${deploy})。待たずに進みます。"
                     exit 0 ;;
+                esac
+                echo "::error::${WAIT_FOR} の配信ジョブが ${deploy} で終わりました。${WAIT_FOR} を配信し直してから、このジョブを再実行してください。"
+                exit 1 ;;
+              none)
+                case "${approve}" in
+                  waiting/*)
+                    echo "::notice::${WAIT_FOR} は承認されていません。今回は ${WAIT_FOR} を配信しないものとして、待たずに進みます。"
+                    exit 0 ;;
+                  in_progress/* | completed/success)
+                    # 承認済みで、配信ジョブがまだ出ていない。出てくるのを待つ。
+                    is_confirmed=true
+                    unknown=0 ;;
+                  completed/*)
+                    echo "::notice::${WAIT_FOR} の承認が ${approve} で終わっています。今回は ${WAIT_FOR} を配信しないものとして、待たずに進みます。"
+                    exit 0 ;;
+                  none)
+                    unknown=$(( unknown + 1 ))
+                    reason="${WAIT_FOR} のジョブが、この run に見つからない（ジョブ名が変わった可能性がある）" ;;
+                  *)
+                    # queued などは、承認待ちに入る直前にも、承認された直後にも現れる。次の読み取りで確かめる。
+                    unknown=$(( unknown + 1 ))
+                    reason="${WAIT_FOR} の承認ジョブの状態が定まらない (${approve})" ;;
                 esac ;;
+              *)
+                unknown=$(( unknown + 1 ))
+                reason="${WAIT_FOR} の配信ジョブの状態を読み取れない (${deploy})" ;;
             esac
 
-            if [ "$(date +%s)" -ge "${deadline}" ]; then
-              echo "::error::${WAIT_FOR} の配信が ${TIMEOUT_SECONDS} 秒以内に終わりませんでした。${WAIT_FOR} が shared の承認待ちのままになっていないかを確かめ、終わってからこのジョブを再実行してください。"
-              exit 1
+            if [ "${unknown}" -gt 0 ]; then
+              echo "$(date +%T) ${reason} (${unknown}/${limit})"
+              sleep 5
+            else
+              sleep 10
             fi
-            sleep 10
           done
       - name: Work
         run: |

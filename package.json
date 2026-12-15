@@ -1,1 +1,5 @@
-{ "name": "gated-deploy-lab", "version": "0.1.0-0", "private": true }
+{
+  "name": "gated-deploy-lab",
+  "version": "0.1.0-1",
+  "private": true
+}

@@ -15,11 +15,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ inputs.release_branch }}' }
+        with: { ref: '${{ inputs.release_branch }}', fetch-depth: 3 }
       - run: |
           set -euo pipefail
           VERSION="$(jq -r .version package.json)"
           SUBJECT="$(git log -1 --format=%s)"
+          # This repository also accepts a merge commit whose merged-in commit is the version bump.
+          if git rev-parse -q --verify 'HEAD^2' >/dev/null; then SUBJECT="$(git log -1 --format=%s 'HEAD^2')"; fi
           case "${SUBJECT}" in
             "chore(release): ${VERSION}" | "chore(release): ${VERSION} (#"*) ;;
             *) echo "tip is not the version bump commit: ${SUBJECT}" >&2; exit 1 ;;

@@ -9,3 +9,6 @@ Every job only sleeps and prints. Nothing is built or deployed.
   (one shared environment).
 - `ordering.yml`: two units, `leader` and `follower`. The follower's `run` job waits until the
   leader's `run` job has succeeded, if the leader was picked in the same run.
+- `deploy-production.yml`: runs when a version tag is pushed. Each app has a `pick` approval
+  (its own environment) and a `run` job in the shared environment. The release is prepared with
+  `release-version-pr.yml` (version bump PR) and `release-tag.yml` (pushes the tag).
